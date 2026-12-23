@@ -1,0 +1,133 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>pgAdmin4 on Restricted Kubernetes</title>
+<meta name="description" content="Run the official pgAdmin4 image under the most restrictive Kubernetes securityContext.">
+<meta property="og:title" content="pgAdmin4 on Restricted Kubernetes">
+<meta property="og:description" content="Run the official pgAdmin4 image under the most restrictive Kubernetes securityContext.">
+<link rel="icon" href="../favicon.ico">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Schibsted+Grotesk:wght@400;600;700&amp;display=swap">
+<link rel="stylesheet" href="../style.css">
+</head>
+<body>
+<div class="top"><div class="wrap">
+<nav><a href="../">Koren Peretz</a></nav>
+<div class="sub"><h1>pgAdmin4 on Restricted Kubernetes</h1><p class="lead">Running the official image under the most restrictive securityContext. Written May 14, 2025.</p></div>
+</div></div>
+<main class="wrap">
+<article>
+<p class="note"><strong>Update, October 8, 2025:</strong> my official pgAdmin4 Helm chart was merged (<a href="https://github.com/pgadmin-org/pgadmin4/pull/9122">PR</a>). It is available at <code>oci://docker.io/dpage/pgadmin4-helm</code>.</p>
+<p>Running pgAdmin4 on Kubernetes distributions with security policies such as OpenShift’s <code>restricted-v2</code> SCC or the <code>restricted</code> Pod Security Standard can be a real pain, even if you know Kubernetes security well. Most people end up giving the container extra privileges, building a custom image, or giving up.</p>
+<p>The image used to run as the named user <code>pgadmin</code>. With <code>runAsNonRoot: true</code>, Kubernetes can’t tell from the image metadata which UID that is, and fails with <code>CreateContainerConfigError</code>. I changed the official Dockerfile to use UID 5050 instead (<a href="https://github.com/pgadmin-org/pgadmin4/pull/8736">PR</a>). The change ships in pgAdmin4 v9.4.0; until that is released, use the <code>snapshot</code> tag.</p>
+<h2>What needs handling</h2>
+<ol>
+<li>Listen on a port above 1023. Required on OpenShift, or if you choose option B in step 7.</li>
+<li>Disable Postfix. Otherwise the application logs a warning, but doesn’t crash.</li>
+<li>Writes to <code>/var/lib/pgadmin</code>.</li>
+<li>Writes to <code>/var/log/pgadmin</code>.</li>
+<li>Writes to <code>/tmp</code>. Required only with <code>readOnlyRootFilesystem: true</code>.</li>
+<li><code>/pgadmin4/config_distro.py</code> is overwritten at runtime.</li>
+<li>The <code>/venv/bin/python3: Operation not permitted</code> error. There are two fixes, depending on your security policy.</li>
+</ol>
+<p>Steps 3, 4 and 6 are optional if you run as user 5050 with <code>readOnlyRootFilesystem: false</code>, and required otherwise.</p>
+<h2>The fixes</h2>
+<h3>1. Change the listen port</h3>
+<pre><code>env:
+  - name: PGADMIN_LISTEN_PORT
+    value: &quot;8080&quot;</code></pre>
+<h3>2. Disable Postfix</h3>
+<pre><code>env:
+  - name: PGADMIN_DISABLE_POSTFIX
+    value: &quot;true&quot;</code></pre>
+<h3>3. Mount the data directory</h3>
+<p>Use either a PVC or an <code>emptyDir</code>.</p>
+<pre><code>volumes:
+  - name: pgadmin-data
+    emptyDir: {}</code></pre>
+<pre><code>volumeMounts:
+  - name: pgadmin-data
+    mountPath: /var/lib/pgadmin</code></pre>
+<h3>4 and 5. Mount the log and temp directories</h3>
+<pre><code>volumes:
+  - name: empty-dir
+    emptyDir: {}</code></pre>
+<pre><code>volumeMounts:
+  - name: empty-dir
+    mountPath: /var/log/pgadmin
+    subPath: logs
+  - name: empty-dir
+    mountPath: /tmp
+    subPath: tmp</code></pre>
+<h3>6. Make config_distro.py writable</h3>
+<p>The file is empty and gets overwritten at runtime. Either mount your own from a ConfigMap, or, as here, change its permissions in an initContainer and mount the copy in the main container.</p>
+<pre><code>volumes:
+  - name: empty-dir
+    emptyDir: {}</code></pre>
+<pre><code>initContainers:
+- name: modify-config-distro-py-permissions
+  image: docker.io/dpage/pgadmin4:&lt;SAME TAG AS THE MAIN CONTAINER&gt;
+  workingDir: /emptydir
+  command: [&quot;sh&quot;, &quot;-x&quot;, &quot;-c&quot;]
+  args: [&quot;cp /pgadmin4/config_distro.py . &amp;&amp; chmod 777 config_distro.py&quot;]
+  securityContext:
+    allowPrivilegeEscalation: false
+    capabilities:
+      drop: [&quot;ALL&quot;]
+    privileged: false
+    readOnlyRootFilesystem: true
+    runAsNonRoot: true
+    seLinuxOptions: {}
+    seccompProfile:
+      type: RuntimeDefault
+  volumeMounts:
+    - name: empty-dir
+      mountPath: /emptydir</code></pre>
+<pre><code>containers:
+- volumeMounts:
+    - name: empty-dir
+      mountPath: /pgadmin4/config_distro.py
+      subPath: config_distro.py</code></pre>
+<h3>7. Unlock python3</h3>
+<p>The end of the <a href="https://github.com/pgadmin-org/pgadmin4/blob/master/Dockerfile">pgAdmin Dockerfile</a> uses <code>setcap</code> so the python3 binary can listen on ports below 1024 as a non-root user. That keeps the default port 80 working with UID 5050, but it breaks when capabilities are dropped.</p>
+<p><strong>Option A: add the capability back.</strong> The restricted Pod Security Standard and OpenShift SCCs make you drop every capability, but allow adding back <code>NET_BIND_SERVICE</code>, which is the one pgAdmin needs.</p>
+<pre><code>securityContext:
+  capabilities:
+    drop: [&quot;ALL&quot;]
+    add: [&quot;NET_BIND_SERVICE&quot;]</code></pre>
+<p><strong>Option B: remove it from the binary. This always works.</strong> If a Kyverno or OPA Gatekeeper policy forbids adding <code>NET_BIND_SERVICE</code>, copy python3 in an initContainer, which drops the file capability, and mount the copy over the original.</p>
+<pre><code>initContainers:
+- name: unset-python3-cli-net-cap
+  image: docker.io/dpage/pgadmin4:&lt;SAME TAG AS THE MAIN CONTAINER&gt;
+  workingDir: /emptydir
+  command: [&quot;sh&quot;, &quot;-x&quot;, &quot;-c&quot;]
+  args: [&quot;ls /usr/bin/python3.* | sort -V -r | head -n 1 | xargs -I {} cp {} python3&quot;]
+  securityContext:
+    allowPrivilegeEscalation: false
+    capabilities:
+      drop: [&quot;ALL&quot;]
+    privileged: false
+    readOnlyRootFilesystem: true
+    runAsNonRoot: true
+    seLinuxOptions: {}
+    seccompProfile:
+      type: RuntimeDefault
+  volumeMounts:
+    - name: empty-dir
+      mountPath: /emptydir</code></pre>
+<pre><code>containers:
+- volumeMounts:
+    - name: empty-dir
+      mountPath: /usr/bin/python3
+      subPath: python3</code></pre>
+<h2>Full example</h2>
+<p>Everything above is combined in <a href="deployment.yaml">deployment.yaml</a>. Change the default password before using it.</p>
+<pre><code>kubectl create -f https://korenperetz.github.io/pgadmin4/deployment.yaml -n YOUR_NAMESPACE</code></pre>
+<p>Thanks for reading. Koren.</p>
+</article>
+</main>
+</body>
+</html>
